@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pesquisa de Satisfação - LIBRAS</title>
+    <!-- Configuração do Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Configuração da Fonte Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap" rel="stylesheet">
+    <!-- Ícones Lucide -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Importações Firebase -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, query } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Ativar logs de debug para o Firestore
+        setLogLevel('Debug');
+
+        // Variáveis globais (Module Scope)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        let db = null;
+        let auth = null;
+        let userId = 'anonymous'; 
+        let isFirebaseReady = false; 
+
+        
+        // Função 1: Inicializa Firebase e Autentica (Com tentativa mais robusta)
+        async function initFirebase() {
+            const statusMessage = document.getElementById('firebaseStatus');
+            statusMessage.textContent = 'Tentando conectar...';
+            
+            const firebaseConfigString = typeof __firebase_config !== 'undefined' ? __firebase_config : '{}';
+            let firebaseConfig;
+
+            try {
+                // Tenta parsear a configuração
+                firebaseConfig = JSON.parse(firebaseConfigString);
+            } catch (e) {
+                console.error("Erro: __firebase_config não é um JSON válido.", e);
+                statusMessage.textContent = 'ERRO (Parse): Configuração inválida.';
+                return false;
+            }
+            
+            // Verifica se a chave de API está faltando (motivo mais comum do erro)
+            if (!firebaseConfig.apiKey) {
+                console.warn("Configuração do Firebase vazia ou inválida. O armazenamento de dados não estará ativo.");
+                statusMessage.textContent = 'Alerta: Armazenamento inativo (Sem API Key).';
+                // Deixa isFirebaseReady como false. O submitForm irá checar isso.
+                return false;
+            }
+
+            try {
+                // Inicialização dos serviços
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                // Autenticação (tentativa com token personalizado ou anônima)
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                
+                userId = auth.currentUser?.uid || crypto.randomUUID();
+                document.getElementById('userIdDisplay').textContent = userId;
+                
+                isFirebaseReady = true; // SUCESSO!
+                loadTotalResponses(); // Inicia o listener de respostas
+                statusMessage.textContent = 'Sistema pronto.';
+                statusMessage.className = 'text-xs text-green-600 font-semibold';
+                return true;
+
+            } catch (error) {
+                console.error("Erro fatal ao inicializar Firebase e autenticar:", error);
+                statusMessage.textContent = 'ERRO (Conexão): Falha ao conectar ao Firebase.';
+                statusMessage.className = 'text-xs text-red-600 font-semibold';
+                return false;
+            }
+        }
+        
+        // Função Auxiliar para Coletar TODOS os Dados do Formulário
+        function collectFormData(form) {
+            const data = {
+                timestamp: new Date().toISOString(),
+                userId: userId,
+                nome: form.elements['nome'].value,
+                idade: parseInt(form.elements['idade'].value) || null,
+                escolaridade: form.elements['escolaridade'].value,
+                outraEscolaridade: form.elements['outraEscolaridade'].value, 
+                temInternet: form.elements['temInternet'].value,
+                outraInternet: form.elements['outraInternet'].value,
+                appsFavoritos: form.elements['appsFavoritos'].value,
+                // Coleta dos Likert
+                simplicidade1: form.elements['simplicidade1'].value || null,
+                simplicidade2: form.elements['simplicidade2'].value || null,
+                simplicidade3: form.elements['simplicidade3'].value || null,
+                precisao4: form.elements['precisao4'].value || null,
+                precisao5: form.elements['precisao5'].value || null,
+                tempoGasto6: form.elements['tempoGasto6'].value || null,
+                tempoGasto7: form.elements['tempoGasto7'].value || null,
+                caracteristicas8: form.elements['caracteristicas8'].value || null,
+                caracteristicas9: form.elements['caracteristicas9'].value || null,
+                seguranca10: form.elements['seguranca10'].value || null,
+                seguranca11: form.elements['seguranca11'].value || null,
+                atratividade12: form.elements['atratividade12'].value || null,
+                usabilidade13: form.elements['usabilidade13'].value || null,
+                usabilidade14: form.elements['usabilidade14'].value || null,
+                usabilidade15: form.elements['usabilidade15'].value || null,
+                usabilidade16: form.elements['usabilidade16'].value || null,
+                usabilidade17: form.elements['usabilidade17'].value || null,
+            };
+
+            // Coletar Dispositivos (Checkboxes)
+            const dispositivos = [];
+            document.querySelectorAll('input[name="dispositivo"]:checked').forEach(cb => {
+                dispositivos.push(cb.value);
+            });
+            data.dispositivos = dispositivos;
+            data.outroDispositivo = form.elements['outroDispositivo'].value;
+
+
+            // Coletar Resultados das Tarefas (Sim/Não/Não Sei)
+            const tarefas = {};
+            for (let i = 1; i <= 4; i++) {
+                const radio = form.elements[`tarefa${i}`].value;
+                if (radio) {
+                    tarefas[`tarefa${i}`] = radio;
+                }
+            }
+            data.tarefasRealizadas = tarefas;
+            
+            return data;
+        }
+
+        // Função 2: Lógica de Submissão do Formulário
+        window.submitForm = async function() {
+            const form = document.getElementById('surveyForm');
+            const submitBtn = document.getElementById('submitBtn');
+            const statusMessage = document.getElementById('statusMessage');
+            const exportBtn = document.getElementById('exportBtn');
+
+            // 0. Verifica a validação do HTML nativa antes de prosseguir
+            if (!form.checkValidity()) {
+                statusMessage.textContent = 'Por favor, preencha todos os campos obrigatórios.';
+                statusMessage.className = 'mt-4 p-3 bg-red-100 text-red-700 rounded-lg text-center font-semibold';
+                return;
+            }
+            
+            // 1. Coletar Dados para submissão e/ou exportação
+            const data = collectFormData(form);
+
+            // 2. VERIFICAÇÃO CRÍTICA DE PRONTIDÃO
+            if (!isFirebaseReady || !db) {
+                statusMessage.innerHTML = 'Erro de armazenamento: O Firebase não está ativo. Os dados NÃO serão salvos. <br>Por favor, use o botão **"Exportar Resposta (JSON)"** abaixo para salvar manualmente.';
+                statusMessage.className = 'mt-4 p-3 bg-red-100 text-red-700 rounded-lg text-center font-semibold';
+                console.error("Submissão bloqueada: Firebase não está pronto.");
+                
+                // Mostra o botão de exportação e reinicia o botão de envio (para não parecer travado)
+                exportBtn.classList.remove('hidden');
+                setTimeout(() => {
+                    submitBtn.disabled = false;
+                    submitBtn.innerHTML = '<i data-lucide="send" class="w-6 h-6 mr-2"></i> Enviar Resposta';
+                    submitBtn.className = 'w-full px-8 py-5 text-xl font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition duration-300 rounded-xl shadow-lg mt-8 flex items-center justify-center';
+                    lucide.createIcons();
+                }, 500);
+                
+                return;
+            }
+
+            // Inicia o processo de envio
+            submitBtn.disabled = true;
+            exportBtn.classList.add('hidden'); // Esconde o botão de exportação se o Firebase estiver funcionando
+            submitBtn.innerHTML = '<svg class="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg> Enviando...';
+            statusMessage.textContent = '';
+            statusMessage.className = '';
+
+
+            // 3. Salvar no Firestore (Coleção Pública)
+            const collectionPath = `artifacts/${appId}/public/data/pesquisa_satisfacao_libras`;
+
+            try {
+                await addDoc(collection(db, collectionPath), data);
+                
+                // Sucesso
+                form.reset();
+                submitBtn.innerHTML = 'Pesquisa Enviada! 💖';
+                submitBtn.className = 'w-full px-8 py-5 text-xl font-bold bg-green-600 hover:bg-green-700 text-white transition duration-300 rounded-xl shadow-lg mt-8 flex items-center justify-center';
+                statusMessage.textContent = 'Obrigado! Sua opinião foi registrada com sucesso.';
+                statusMessage.className = 'mt-4 p-3 bg-green-100 text-green-700 rounded-lg text-center font-semibold';
+
+                // Voltar ao normal após alguns segundos
+                setTimeout(() => {
+                    submitBtn.innerHTML = '<i data-lucide="send" class="w-6 h-6 mr-2"></i> Enviar Resposta';
+                    submitBtn.className = 'w-full px-8 py-5 text-xl font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition duration-300 rounded-xl shadow-lg mt-8 flex items-center justify-center';
+                    statusMessage.textContent = '';
+                    statusMessage.className = '';
+                    lucide.createIcons();
+                }, 5000);
+
+            } catch (e) {
+                console.error("Erro ao adicionar documento no Firestore: ", e);
+                statusMessage.textContent = 'Erro ao salvar. Verifique sua conexão ou tente recarregar.';
+                statusMessage.className = 'mt-4 p-3 bg-red-100 text-red-700 rounded-lg text-center';
+            } finally {
+                submitBtn.disabled = false;
+                lucide.createIcons();
+            }
+        }
+        
+        // Função 3: Listener para contagem total (feedback visual)
+        window.loadTotalResponses = function() {
+            if (!db) return;
+            const collectionPath = `artifacts/${appId}/public/data/pesquisa_satisfacao_libras`;
+            try {
+                const q = query(collection(db, collectionPath));
+                onSnapshot(q, (snapshot) => {
+                    const total = snapshot.size;
+                    const display = document.getElementById('totalResponses');
+                    if(display) {
+                         display.textContent = `${total} respostas registradas até agora.`;
+                    }
+                });
+            } catch (e) {
+                console.warn("Não foi possível iniciar o listener de contagem de respostas.", e);
+            }
+        }
+
+        // Função 5: Exportar Dados (Alternativa ao Firebase)
+        window.exportDataAsJson = function() {
+            const form = document.getElementById('surveyForm');
+            
+            // Re-valida o formulário antes de tentar exportar
+            if (!form.checkValidity()) {
+                document.getElementById('statusMessage').innerHTML = 'Por favor, preencha todos os campos obrigatórios antes de exportar.';
+                document.getElementById('statusMessage').className = 'mt-4 p-3 bg-yellow-100 text-yellow-700 rounded-lg text-center font-semibold';
+                return;
+            }
+
+            const data = collectFormData(form);
+            const jsonString = JSON.stringify(data, null, 2);
+            
+            const blob = new Blob([jsonString], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            
+            const a = document.createElement('a');
+            a.href = url;
+            // Define o nome do arquivo com a data
+            const date = new Date().toISOString().slice(0, 10);
+            a.download = `pesquisa_libras_${date}.json`;
+            
+            // Simula o clique e revoga a URL
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+
+            // Reseta o formulário após a exportação manual
+            form.reset();
+            document.getElementById('statusMessage').innerHTML = 'Dados exportados com sucesso! O formulário foi limpo.';
+            document.getElementById('statusMessage').className = 'mt-4 p-3 bg-blue-100 text-blue-700 rounded-lg text-center font-semibold';
+
+        }
+
+        // Função 4: Inicializar na carga da janela
+        window.onload = function() {
+            // Criar ícones Lucide
+            lucide.createIcons(); 
+            
+            // Tenta inicializar e autenticar o Firebase com um pequeno delay para capturar variáveis de ambiente.
+            setTimeout(async () => {
+                await initFirebase();
+            }, 100); 
+        }
+
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fc;
+        }
+        .form-card {
+            background-color: white;
+            padding: 2.5rem;
+            border-radius: 1.5rem;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08);
+        }
+        /* Estilo para Rádios/Checkboxes grandes */
+        input[type="radio"], input[type="checkbox"] {
+            width: 1.5rem;
+            height: 1.5rem;
+            accent-color: #4f46e5; /* Cor primária do Indigo */
+        }
+
+        .likert-option {
+            transition: all 0.2s;
+            cursor: pointer;
+        }
+        .likert-option:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 10px rgba(79, 70, 229, 0.3);
+        }
+        /* Estilo para quando a opção Likert está marcada */
+        .likert-option input:checked + div {
+            /* Cor de fundo é definida no HTML, aqui só garantimos o estilo de seleção */
+            color: white; 
+            border-color: #4f46e5;
+            transform: scale(1.02);
+            box-shadow: 0 4px 10px rgba(79, 70, 229, 0.4);
+        }
+
+        /* Classes de Cores para as opções de resposta */
+        .option-bg-1 { background-color: #fef2f2; border-color: #f87171; } /* Red-50 / Red-400 */
+        .option-text-1 { color: #b91c1c; } /* Red-700 */
+        .option-bg-2 { background-color: #fffbeb; border-color: #fcd34d; } /* Yellow-50 / Yellow-400 */
+        .option-text-2 { color: #b45309; } /* Amber-700 */
+        .option-bg-3 { background-color: #f0f4f8; border-color: #94a3b8; } /* Slate-100 / Slate-400 */
+        .option-text-3 { color: #475569; } /* Slate-700 */
+        .option-bg-4 { background-color: #f0fdf4; border-color: #4ade80; } /* Green-50 / Green-400 */
+        .option-text-4 { color: #15803d; } /* Green-700 */
+        .option-bg-5 { background-color: #ecfdf5; border-color: #34d399; } /* Emerald-50 / Emerald-400 */
+        .option-text-5 { color: #065f46; } /* Emerald-800 */
+
+        /* Estilo para quando a opção é checada - Define a cor de fundo e texto para o estado de seleção */
+        .likert-option input:checked + .option-bg-1 { background-color: #ef4444; color: white; border-color: #ef4444; } /* Red-500 */
+        .likert-option input:checked + .option-bg-2 { background-color: #f59e0b; color: white; border-color: #f59e0b; } /* Amber-500 */
+        .likert-option input:checked + .option-bg-3 { background-color: #64748b; color: white; border-color: #64748b; } /* Slate-500 */
+        .likert-option input:checked + .option-bg-4 { background-color: #22c55e; color: white; border-color: #22c55e; } /* Green-500 */
+        .likert-option input:checked + .option-bg-5 { background-color: #10b981; color: white; border-color: #10b981; } /* Emerald-500 */
+
+    </style>
+</head>
+<body class="min-h-screen p-4 sm:p-8">
+
+    <div class="max-w-4xl mx-auto">
+        
+        <!-- Cabeçalho Principal e Acessibilidade -->
+        <header class="text-center mb-10 p-6 bg-indigo-600 text-white rounded-2xl shadow-xl">
+            <div class="flex items-center justify-center mb-4">
+                <i data-lucide="hand-heart" class="w-10 h-10 mr-4"></i>
+                <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight">PESQUISA LIBRAS SUDESTE PARÁ</h1>
+            </div>
+            <p class="text-xl sm:text-2xl font-medium mt-2">Sua opinião é valiosa para melhorar a acessibilidade!</p>
+        </header>
+
+        <!-- Seção de Acessibilidade/Vídeo LIBRAS -->
+        <div class="mb-10 p-6 bg-indigo-50 rounded-2xl border-2 border-indigo-200">
+            <div class="flex items-center mb-4">
+                <i data-lucide="video" class="w-6 h-6 text-indigo-600 mr-3"></i>
+                <h2 class="text-2xl font-semibold text-indigo-800">Tradução em LIBRAS</h2>
+            </div>
+            <!-- Placeholder para o vídeo. Na versão final, insira um player de vídeo aqui. -->
+            <div class="w-full h-48 bg-indigo-200 rounded-lg flex items-center justify-center text-indigo-700 font-bold text-lg mb-4 shadow-inner">
+                [AQUI ENTRARIA O VÍDEO COM A TRADUÇÃO COMPLETA DA PESQUISA EM LIBRAS]
+            </div>
+            <p class="text-indigo-700 text-base">Este espaço é crucial para a acessibilidade. Por favor, inclua o vídeo com a tradução em LIBRAS de todas as perguntas para os participantes surdos.</p>
+        </div>
+
+
+        <!-- Formulário Principal -->
+        <form id="surveyForm" onsubmit="event.preventDefault(); submitForm();" class="space-y-12">
+            
+            <!-- Seção 1: Informações Básicas -->
+            <div class="form-card">
+                <div class="flex items-center mb-6 border-b pb-4 border-gray-100">
+                    <i data-lucide="user" class="w-7 h-7 text-indigo-600 mr-3"></i>
+                    <h2 class="text-3xl font-bold text-gray-800">1. Sobre Você</h2>
+                    <span id="firebaseStatus" class="ml-auto text-xs text-gray-400">Aguardando conexão...</span>
+                </div>
+                
+                <!-- Nome -->
+                <div class="mb-6">
+                    <label for="nome" class="block text-xl font-medium text-gray-700 mb-2">Qual seu nome?</label>
+                    <input type="text" id="nome" name="nome" required class="w-full p-4 border-2 border-gray-300 rounded-xl focus:ring-indigo-500 focus:border-indigo-500 text-lg">
+                </div>
+                
+                <!-- Idade -->
+                <div class="mb-6">
+                    <label for="idade" class="block text-xl font-medium text-gray-700 mb-2">Qual sua idade?</label>
+                    <input type="number" id="idade" name="idade" min="10" required class="w-full p-4 border-2 border-gray-300 rounded-xl focus:ring-indigo-500 focus:border-indigo-500 text-lg">
+                </div>
+
+                <!-- Escolaridade (Radio Group) -->
+                <div class="mb-6">
+                    <label class="block text-xl font-medium text-gray-700 mb-4">Escolaridade:</label>
+                    <div class="grid grid-cols-2 md:grid-cols-3 gap-4">
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="radio" name="escolaridade" value="Fundamental" required class="mr-3">
+                            Fundamental
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="radio" name="escolaridade" value="Médio" class="mr-3">
+                            Médio
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="radio" name="escolaridade" value="Superior" class="mr-3">
+                            Superior
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="radio" name="escolaridade" value="Pós Graduação" class="mr-3">
+                            Pós Graduação
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg col-span-2 md:col-span-1">
+                            <input type="radio" name="escolaridade" value="Outro" class="mr-3">
+                            Outro
+                        </label>
+                    </div>
+                    <input type="text" name="outraEscolaridade" placeholder="Se Outro, especifique" class="w-full p-3 border-2 border-gray-300 rounded-xl mt-3 text-base">
+                </div>
+
+                <!-- Internet em Casa -->
+                <div class="mb-6">
+                    <label class="block text-xl font-medium text-gray-700 mb-4">Você tem internet em casa?</label>
+                    <div class="flex flex-wrap gap-4">
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="radio" name="temInternet" value="Sim" required class="mr-3">
+                            Sim
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="radio" name="temInternet" value="Não" class="mr-3">
+                            Não
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="radio" name="temInternet" value="Outro" class="mr-3">
+                            Outro
+                        </label>
+                    </div>
+                    <input type="text" id="outraInternet" name="outraInternet" placeholder="Se Outro, especifique (ex: só no trabalho)" class="w-full p-3 border-2 border-gray-300 rounded-xl mt-3 text-base">
+                </div>
+
+
+                <!-- Dispositivos Eletrônicos (Checkboxes) -->
+                <div class="mb-6">
+                    <label class="block text-xl font-medium text-gray-700 mb-4">Você tem alguns desses dispositivos eletrônicos? (Pode marcar vários)</label>
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-4">
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="checkbox" name="dispositivo" value="Celular" class="mr-3">
+                            <i data-lucide="smartphone" class="w-5 h-5 mr-2"></i> Celular
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="checkbox" name="dispositivo" value="Tablet" class="mr-3">
+                            <i data-lucide="tablet" class="w-5 h-5 mr-2"></i> Tablet
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="checkbox" name="dispositivo" value="Computador" class="mr-3">
+                            <i data-lucide="laptop" class="w-5 h-5 mr-2"></i> Computador
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg">
+                            <input type="checkbox" name="dispositivo" value="Smart TV" class="mr-3">
+                            <i data-lucide="tv" class="w-5 h-5 mr-2"></i> Smart TV
+                        </label>
+                        <label class="p-4 bg-gray-50 border border-gray-200 rounded-xl hover:bg-indigo-50 flex items-center text-lg col-span-2 sm:col-span-1">
+                            <input type="checkbox" name="dispositivo" value="Outro" class="mr-3">
+                            Outro
+                        </label>
+                    </div>
+                    <input type="text" name="outroDispositivo" placeholder="Se Outro, especifique" class="w-full p-3 border-2 border-gray-300 rounded-xl mt-3 text-base">
+                </div>
+
+                <!-- Apps Favoritos -->
+                <div>
+                    <label for="appsFavoritos" class="block text-xl font-medium text-gray-700 mb-2">Dê exemplos de aplicativos que você gosta e acha fácil utilizar:</label>
+                    <textarea id="appsFavoritos" name="appsFavoritos" rows="3" class="w-full p-4 border-2 border-gray-300 rounded-xl focus:ring-indigo-500 focus:border-indigo-500 text-lg"></textarea>
+                </div>
+            </div>
+
+            <!-- Seção 2: Tarefas Específicas -->
+            <div class="form-card">
+                <div class="flex items-center mb-6 border-b pb-4 border-gray-100">
+                    <i data-lucide="check-square" class="w-7 h-7 text-indigo-600 mr-3"></i>
+                    <h2 class="text-3xl font-bold text-gray-800">2. Tarefas do Aplicativo</h2>
+                </div>
+                <p class="text-gray-600 mb-6 text-lg font-medium">Por favor, responda se você conseguiu completar as tarefas no aplicativo *Libras Sudeste Pará* antes de chegar a esta seção.</p>
+
+                <!-- Grupo de Tarefas -->
+                <div class="space-y-6">
+                    <!-- T1 -->
+                    <div class="p-4 border border-gray-200 rounded-xl bg-gray-50">
+                        <label class="block text-lg font-semibold text-gray-700 mb-3">T1: Você conseguiu criar e encontrar a categoria "Marabá"?</label>
+                        <div class="flex flex-wrap gap-4">
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa1" value="Sim" required class="hidden">
+                                <div class="p-1">SIM</div>
+                            </label>
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa1" value="Não" class="hidden">
+                                <div class="p-1">NÃO</div>
+                            </label>
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa1" value="Não Sei" class="hidden">
+                                <div class="p-1">NÃO SEI</div>
+                            </label>
+                        </div>
+                    </div>
+                    <!-- T2 -->
+                    <div class="p-4 border border-gray-200 rounded-xl bg-gray-50">
+                        <label class="block text-lg font-semibold text-gray-700 mb-3">T2: Você conseguiu encontrar a palavra "Tabuada" na opção "Matemática"?</label>
+                        <div class="flex flex-wrap gap-4">
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa2" value="Sim" required class="hidden">
+                                <div class="p-1">SIM</div>
+                            </label>
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa2" value="Não" class="hidden">
+                                <div class="p-1">NÃO</div>
+                            </label>
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa2" value="Não Sei" class="hidden">
+                                <div class="p-1">NÃO SEI</div>
+                            </label>
+                        </div>
+                    </div>
+                    <!-- T3 -->
+                    <div class="p-4 border border-gray-200 rounded-xl bg-gray-50">
+                        <label class="block text-lg font-semibold text-gray-700 mb-3">T3: Você conseguiu encontrar a letra 'A' na página "Alfabeto"?</label>
+                        <div class="flex flex-wrap gap-4">
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa3" value="Sim" required class="hidden">
+                                <div class="p-1">SIM</div>
+                            </label>
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa3" value="Não" class="hidden">
+                                <div class="p-1">NÃO</div>
+                            </label>
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa3" value="Não Sei" class="hidden">
+                                <div class="p-1">NÃO SEI</div>
+                            </label>
+                        </div>
+                    </div>
+                    <!-- T4 -->
+                    <div class="p-4 border border-gray-200 rounded-xl bg-gray-50">
+                        <label class="block text-lg font-semibold text-gray-700 mb-3">T4: Você conseguiu fazer a pesquisa e encontrar a palavra "Bom dia"?</label>
+                        <div class="flex flex-wrap gap-4">
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa4" value="Sim" required class="hidden">
+                                <div class="p-1">SIM</div>
+                            </label>
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa4" value="Não" class="hidden">
+                                <div class="p-1">NÃO</div>
+                            </label>
+                            <label class="likert-option flex-1 min-w-[80px] text-center p-3 border-2 border-gray-300 rounded-lg text-lg font-medium">
+                                <input type="radio" name="tarefa4" value="Não Sei" class="hidden">
+                                <div class="p-1">NÃO SEI</div>
+                            </label>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+
+            <!-- Seção 3: Avaliação do Aplicativo (Escala Likert com Emotes) -->
+            <div class="form-card">
+                <div class="flex items-center mb-6 border-b pb-4 border-gray-100">
+                    <i data-lucide="award" class="w-7 h-7 text-indigo-600 mr-3"></i>
+                    <h2 class="text-3xl font-bold text-gray-800">3. Avaliação de Satisfação</h2>
+                </div>
+                
+                <p class="text-gray-600 mb-6 text-lg font-medium">Avalie as afirmações abaixo selecionando o emote que melhor representa sua opinião:</p>
+                
+                <!-- Descrição da Escala (Visual e Destacada) -->
+                <div class="mb-8 p-4 bg-yellow-50 border-l-4 border-yellow-500 rounded-xl shadow-md">
+                    <p class="text-xl font-bold text-yellow-800 mb-2">ESCALA VISUAL</p>
+                    <div class="grid grid-cols-5 text-center gap-2 text-sm sm:text-base font-bold">
+                        <span class="text-red-600">1. 😡 Discordo Forte</span>
+                        <span class="text-amber-600">2. 🙁 Discordo</span>
+                        <span class="text-slate-600">3. 😐 Neutro</span>
+                        <span class="text-green-600">4. 🙂 Concordo</span>
+                        <span class="text-emerald-700">5. 😍 Concordo Forte</span>
+                    </div>
+                </div>
+
+                <!-- Função para gerar um grupo de perguntas Likert (MODIFICADA) -->
+                <script>
+                    // Manter a função de renderização fora do window.onload para ser chamada no script do módulo
+                    function renderLikertGroup(title, icon, questions, groupNamePrefix) {
+                        
+                        const options = [
+                            { value: 1, emote: '😡', text: 'Discordo Forte', bgClass: 'option-bg-1', textClass: 'option-text-1' },
+                            { value: 2, emote: '🙁', text: 'Discordo', bgClass: 'option-bg-2', textClass: 'option-text-2' },
+                            { value: 3, emote: '😐', text: 'Neutro', bgClass: 'option-bg-3', textClass: 'option-text-3' },
+                            { value: 4, emote: '🙂', text: 'Concordo', bgClass: 'option-bg-4', textClass: 'option-text-4' },
+                            { value: 5, emote: '😍', text: 'Concordo Forte', bgClass: 'option-bg-5', textClass: 'option-text-5' },
+                        ];
+                        
+                        const html = `
+                            <div class="mb-10 pt-4 border-t border-indigo-100">
+                                <div class="flex items-center mb-6">
+                                    <i data-lucide="${icon}" class="w-6 h-6 text-indigo-500 mr-2"></i>
+                                    <h3 class="text-2xl font-semibold text-indigo-700">${title.toUpperCase()}</h3>
+                                </div>
+                                <div class="space-y-6">
+                                    ${questions.map((q, index) => `
+                                        <div class="p-5 border-2 border-gray-100 rounded-xl bg-white shadow-sm">
+                                            <label class="block text-lg font-medium text-gray-800 mb-4">${q.number}. ${q.text}</label>
+                                            <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                                                ${options.map(opt => `
+                                                    <label class="likert-option border-2 border-gray-300 rounded-xl overflow-hidden">
+                                                        <input type="radio" name="${groupNamePrefix}${q.number}" value="${opt.value}" required class="hidden">
+                                                        <div class="flex flex-col items-center justify-center p-3 h-full ${opt.bgClass} ${opt.textClass} text-base font-semibold transition duration-200">
+                                                            <span class="text-3xl">${opt.emote}</span>
+                                                            <span class="text-center mt-1">${opt.text}</span>
+                                                        </div>
+                                                    </label>
+                                                `).join('')}
+                                            </div>
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            </div>
+                        `;
+                        return html;
+                    }
+
+                    // A função que preenche o container é chamada no final do <body>
+                    document.addEventListener('DOMContentLoaded', function() {
+                        const likertContainer = document.getElementById('likertContainer');
+                        if (likertContainer) {
+                            
+                            const simplicidade = [
+                                { number: 1, text: "Eu achei fácil inserir os dados na caixa de pesquisa." },
+                                { number: 2, text: "O aplicativo é fácil de aprender." },
+                                { number: 3, text: "O aplicativo possui informações corretas e precisas." },
+                            ];
+                            const precisao = [
+                                { number: 4, text: "As tarefas executadas dentro do aplicativo são finalizadas corretamente na primeira tentativa?" },
+                                { number: 5, text: "O aplicativo funciona sem erros ou falhas." },
+                            ];
+                            const tempoGasto = [
+                                { number: 6, text: "As tarefas são executadas em poucas etapas." },
+                                { number: 7, text: "O aplicativo me economiza tempo (é prático de usar)." },
+                            ];
+                            const caracteristicas = [
+                                { number: 8, text: "O aplicativo fornece todos os recursos que eu preciso." },
+                                { number: 9, text: "As telas do aplicativo são divididas em seções de forma lógica/sequencial, facilitando a navegação." },
+                            ];
+                            const seguranca = [
+                                { number: 10, text: "O aplicativo não possui efeitos colaterais como cansaço visual e fadiga ou esforço muscular durante seu uso." },
+                                { number: 11, text: "Sinto-me seguro ao usar o aplicativo em geral." },
+                            ];
+                            const atratividade = [
+                                { number: 12, text: "A interface do aplicativo é atraente e visualmente agradável." },
+                            ];
+                            const usabilidade = [
+                                { number: 13, text: "Eu acho que gostaria de usar esse aplicativo com frequência." },
+                                { number: 14, text: "Eu acho o aplicativo exagerado na complexidade." },
+                                { number: 15, text: "Eu acho que precisaria de ajuda de uma pessoa com conhecimentos técnicos para usar o aplicativo." },
+                                { number: 16, text: "Eu acho que as várias funções do aplicativo estão muito bem integradas." },
+                                { number: 17, text: "Eu imagino que as pessoas aprenderão como usar esse aplicativo rapidamente." },
+                            ];
+
+                            likertContainer.innerHTML += renderLikertGroup("Simplicidade", "lightbulb", simplicidade, "simplicidade");
+                            likertContainer.innerHTML += renderLikertGroup("Precisão", "target", precisao, "precisao");
+                            likertContainer.innerHTML += renderLikertGroup("Tempo Gasto", "clock", tempoGasto, "tempoGasto");
+                            likertContainer.innerHTML += renderLikertGroup("Características", "layers", caracteristicas, "caracteristicas");
+                            likertContainer.innerHTML += renderLikertGroup("Segurança", "shield-check", seguranca, "seguranca");
+                            likertContainer.innerHTML += renderLikertGroup("Atratividade", "heart", atratividade, "atratividade");
+                            likertContainer.innerHTML += renderLikertGroup("Usabilidade", "rocket", usabilidade, "usabilidade");
+                        }
+                        
+                        // Criar ícones Lucide no fim do DOMContentLoaded
+                        lucide.createIcons();
+                    });
+                </script>
+
+                <!-- Container onde o JavaScript injetará as perguntas Likert -->
+                <div id="likertContainer">
+                    <!-- O conteúdo será injetado aqui -->
+                </div>
+            </div>
+
+            <!-- Botão de Submissão -->
+            <div id="statusMessage" class="mt-4"></div>
+            
+            <div class="space-y-4">
+                <button type="submit" id="submitBtn" class="w-full px-8 py-5 text-xl font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition duration-300 rounded-xl shadow-lg flex items-center justify-center">
+                    <i data-lucide="send" class="w-6 h-6 mr-2"></i> Enviar Resposta
+                </button>
+
+                <!-- Botão de Exportação Manual (Alternativa ao Firebase) -->
+                <button type="button" id="exportBtn" onclick="exportDataAsJson()" class="hidden w-full px-8 py-4 text-lg font-bold bg-gray-500 hover:bg-gray-600 text-white transition duration-300 rounded-xl shadow-lg flex items-center justify-center">
+                    <i data-lucide="download" class="w-5 h-5 mr-2"></i> Exportar Resposta (JSON)
+                </button>
+            </div>
+            
+        </form>
+
+        <!-- Rodapé -->
+        <footer class="text-center mt-10 p-4 text-gray-500 text-sm">
+            <p id="totalResponses">Carregando total de respostas...</p>
+            <p class="mt-2">ID da Sessão (Para Suporte): <span id="userIdDisplay" class="font-mono text-xs bg-gray-200 p-1 rounded"></span></p>
+            <p class="mt-4">Projeto LIBRAS SUDESTE PARÁ - Todos os Direitos Reservados.</p>
+        </footer>
+    </div>
+
+</body>
+</html>
